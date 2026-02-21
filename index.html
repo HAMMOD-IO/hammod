@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Fireball Ring Escape</title>
+  <style>
+    :root {
+      color-scheme: dark;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: radial-gradient(circle at center, #11131a 0%, #06070b 70%);
+      font-family: Inter, Segoe UI, Roboto, sans-serif;
+    }
+
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+
+    .hud {
+      position: fixed;
+      top: 14px;
+      left: 14px;
+      color: #dce4ff;
+      font-size: 12px;
+      letter-spacing: 0.03em;
+      opacity: 0.75;
+      user-select: none;
+      pointer-events: none;
+      line-height: 1.45;
+      text-transform: uppercase;
+    }
+
+    .hud b {
+      color: #ffffff;
+      opacity: 0.95;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas"></canvas>
+  <div class="hud">
+    <div><b>A</b> : spawn rotating escape hole</div>
+    <div><b>Space</b> : ring pulse + black-hole pull</div>
+  </div>
+
+  <script>
+    (() => {
+      'use strict';
+
+      const TAU = Math.PI * 2;
+      const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
+
+      class TrailSystem {
+        constructor() {
+          this.particles = [];
+        }
+
+        emit(x, y, vx, vy, strength = 1) {
+          const count = 2 + ((Math.random() * 3) | 0);
+          for (let i = 0; i < count; i += 1) {
+            this.particles.push({
+              x,
+              y,
+              vx: vx * 0.18 + (Math.random() - 0.5) * 24,
+              vy: vy * 0.18 + (Math.random() - 0.5) * 24,
+              life: 0.25 + Math.random() * 0.55,
+              age: 0,
+              r: 3 + Math.random() * 5 * strength,
+              heat: Math.random()
+            });
+          }
+        }
+
+        update(dt) {
+          for (const p of this.particles) {
+            p.age += dt;
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.vx *= 0.985;
+            p.vy = p.vy * 0.985 - 8 * dt;
+            p.r *= 0.993;
+          }
+          this.particles = this.particles.filter((p) => p.age < p.life && p.r > 0.3);
+        }
+
+        draw(ctx) {
+          ctx.save();
+          ctx.globalCompositeOperation = 'lighter';
+          for (const p of this.particles) {
+            const t = p.age / p.life;
+            const alpha = (1 - t) * 0.58;
+            const hue = 20 + 36 * (1 - p.heat);
+            const grad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.r);
+            grad.addColorStop(0, `hsla(${hue}, 100%, 65%, ${alpha})`);
+            grad.addColorStop(1, `hsla(${hue + 25}, 100%, 40%, 0)`);
+            ctx.fillStyle = grad;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, p.r, 0, TAU);
+            ctx.fill();
+          }
+          ctx.restore();
+        }
+      }
+
+      class FireballGame {
+        constructor(canvas) {
+          this.canvas = canvas;
+          this.ctx = canvas.getContext('2d');
+          this.trails = new TrailSystem();
+
+          this.width = 0;
+          this.height = 0;
+          this.cx = 0;
+          this.cy = 0;
+
+          this.baseRingRadius = 0;
+          this.ringRadius = 0;
+          this.ringScale = 1;
+          this.ringScaleTarget = 1;
+          this.ringThickness = 30;
+
+          this.ball = {
+            radius: 12,
+            orbitRadius: 0,
+            orbitRadiusTarget: 0,
+            angle: 0,
+            angularVel: 1.9,
+            x: 0,
+            y: 0,
+            vx: 0,
+            vy: 0,
+            escaped: false
+          };
+
+          this.hole = {
+            active: false,
+            angle: 0,
+            speed: 0.95,
+            arcSize: 0.22,
+            radiusFactor: 0.96
+          };
+
+          this.blackHoleTimer = 0;
+          this.lastTime = 0;
+
+          this.bindEvents();
+          this.resize();
+          requestAnimationFrame((t) => this.frame(t));
+        }
+
+        bindEvents() {
+          window.addEventListener('resize', () => this.resize());
+          window.addEventListener('keydown', (ev) => {
+            if (ev.repeat) return;
+
+            if (ev.code === 'KeyA') {
+              this.spawnHole();
+            }
+
+            if (ev.code === 'Space') {
+              ev.preventDefault();
+              this.blackHolePulse();
+            }
+          });
+        }
+
+        resize() {
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          this.width = Math.floor(window.innerWidth);
+          this.height = Math.floor(window.innerHeight);
+
+          this.canvas.width = Math.floor(this.width * dpr);
+          this.canvas.height = Math.floor(this.height * dpr);
+          this.canvas.style.width = `${this.width}px`;
+          this.canvas.style.height = `${this.height}px`;
+
+          this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+          this.cx = this.width * 0.5;
+          this.cy = this.height * 0.5;
+
+          this.baseRingRadius = Math.min(this.width, this.height) * 0.27;
+          this.ringRadius = this.baseRingRadius;
+          this.ball.orbitRadiusTarget = this.baseRingRadius * 0.84;
+
+          if (!this.ball.x && !this.ball.y) {
+            this.ball.orbitRadius = this.ball.orbitRadiusTarget;
+            this.ball.angle = -Math.PI * 0.35;
+            this.syncBallToOrbit();
+          }
+        }
+
+        spawnHole() {
+          this.hole.active = true;
+          if (this.ball.escaped) {
+            this.ball.escaped = false;
+            this.ball.angle = Math.atan2(this.ball.y - this.cy, this.ball.x - this.cx);
+            const dist = Math.hypot(this.ball.x - this.cx, this.ball.y - this.cy);
+            this.ball.orbitRadius = dist;
+            this.ball.orbitRadiusTarget = this.baseRingRadius * 0.84;
+            this.ball.vx = 0;
+            this.ball.vy = 0;
+          }
+        }
+
+        blackHolePulse() {
+          this.blackHoleTimer = 0.7;
+          this.ringScaleTarget = 1.1;
+        }
+
+        syncBallToOrbit() {
+          this.ball.x = this.cx + Math.cos(this.ball.angle) * this.ball.orbitRadius;
+          this.ball.y = this.cy + Math.sin(this.ball.angle) * this.ball.orbitRadius;
+        }
+
+        update(dt) {
+          this.ringScaleTarget += (1 - this.ringScaleTarget) * clamp(dt * 4, 0, 1);
+          this.ringScale += (this.ringScaleTarget - this.ringScale) * clamp(dt * 8, 0, 1);
+          this.ringRadius = this.baseRingRadius * this.ringScale;
+
+          if (this.blackHoleTimer > 0) {
+            this.blackHoleTimer = Math.max(0, this.blackHoleTimer - dt);
+          }
+
+          if (this.hole.active) {
+            this.hole.angle = (this.hole.angle + this.hole.speed * dt) % TAU;
+          }
+
+          if (!this.ball.escaped) {
+            const pullStrength = this.blackHoleTimer > 0 ? 1 : 0;
+            const targetOrbit = this.baseRingRadius * (0.84 - pullStrength * 0.16);
+            this.ball.orbitRadiusTarget = targetOrbit;
+            this.ball.orbitRadius += (this.ball.orbitRadiusTarget - this.ball.orbitRadius) * clamp(dt * 3.2, 0, 1);
+
+            const speedBoost = this.blackHoleTimer > 0 ? 0.85 : 0;
+            this.ball.angularVel += (1.9 + speedBoost - this.ball.angularVel) * clamp(dt * 3.5, 0, 1);
+            this.ball.angle = (this.ball.angle + this.ball.angularVel * dt) % TAU;
+
+            this.syncBallToOrbit();
+
+            if (this.hole.active) {
+              const delta = Math.abs(Math.atan2(Math.sin(this.ball.angle - this.hole.angle), Math.cos(this.ball.angle - this.hole.angle)));
+              if (delta < this.hole.arcSize * 0.55) {
+                this.triggerEscape();
+              }
+            }
+          } else {
+            const dx = this.cx - this.ball.x;
+            const dy = this.cy - this.ball.y;
+            const dist = Math.hypot(dx, dy) + 0.001;
+
+            const centerPull = this.blackHoleTimer > 0 ? 165 : 45;
+            const ax = (dx / dist) * centerPull;
+            const ay = (dy / dist) * centerPull;
+
+            this.ball.vx += ax * dt;
+            this.ball.vy += ay * dt;
+            this.ball.vy += 22 * dt;
+
+            this.ball.vx *= 0.997;
+            this.ball.vy *= 0.997;
+
+            this.ball.x += this.ball.vx * dt;
+            this.ball.y += this.ball.vy * dt;
+          }
+
+          this.trails.emit(this.ball.x, this.ball.y, -this.ball.vx - Math.cos(this.ball.angle) * 70, -this.ball.vy - Math.sin(this.ball.angle) * 70, this.blackHoleTimer > 0 ? 1.3 : 1);
+          this.trails.update(dt);
+        }
+
+        triggerEscape() {
+          this.ball.escaped = true;
+          const tangent = this.ball.angle + Math.PI / 2;
+          const out = this.ball.angle;
+          const tangentialSpeed = this.ball.angularVel * this.ball.orbitRadius;
+          const outwardBoost = 170;
+
+          this.ball.vx = Math.cos(tangent) * tangentialSpeed + Math.cos(out) * outwardBoost;
+          this.ball.vy = Math.sin(tangent) * tangentialSpeed + Math.sin(out) * outwardBoost;
+        }
+
+        drawBackground() {
+          const ctx = this.ctx;
+          ctx.clearRect(0, 0, this.width, this.height);
+
+          const glow = ctx.createRadialGradient(this.cx, this.cy, 10, this.cx, this.cy, this.ringRadius * 1.8);
+          glow.addColorStop(0, 'rgba(125,140,255,0.05)');
+          glow.addColorStop(1, 'rgba(0,0,0,0)');
+          ctx.fillStyle = glow;
+          ctx.fillRect(0, 0, this.width, this.height);
+        }
+
+        drawRing() {
+          const ctx = this.ctx;
+
+          ctx.save();
+          ctx.translate(this.cx, this.cy);
+
+          const cloudGrad = ctx.createRadialGradient(0, 0, this.ringRadius - this.ringThickness, 0, 0, this.ringRadius + this.ringThickness * 0.9);
+          cloudGrad.addColorStop(0, 'rgba(255,255,255,0.07)');
+          cloudGrad.addColorStop(0.55, 'rgba(198,213,255,0.22)');
+          cloudGrad.addColorStop(1, 'rgba(179,196,255,0.04)');
+
+          ctx.strokeStyle = cloudGrad;
+          ctx.lineWidth = this.ringThickness;
+          ctx.lineCap = 'round';
+          ctx.shadowBlur = 30;
+          ctx.shadowColor = 'rgba(155, 186, 255, 0.24)';
+
+          if (this.hole.active) {
+            const half = this.hole.arcSize * 0.5;
+            const start = this.hole.angle - half;
+            const end = this.hole.angle + half;
+
+            ctx.beginPath();
+            ctx.arc(0, 0, this.ringRadius, end, start + TAU);
+            ctx.stroke();
+
+            const holeX = Math.cos(this.hole.angle) * this.ringRadius;
+            const holeY = Math.sin(this.hole.angle) * this.ringRadius;
+            const holeGlow = ctx.createRadialGradient(holeX, holeY, 0, holeX, holeY, 24);
+            holeGlow.addColorStop(0, 'rgba(255,255,255,0.35)');
+            holeGlow.addColorStop(1, 'rgba(255,255,255,0)');
+            ctx.fillStyle = holeGlow;
+            ctx.beginPath();
+            ctx.arc(holeX, holeY, 24, 0, TAU);
+            ctx.fill();
+          } else {
+            ctx.beginPath();
+            ctx.arc(0, 0, this.ringRadius, 0, TAU);
+            ctx.stroke();
+          }
+
+          ctx.restore();
+        }
+
+        drawFireball() {
+          const ctx = this.ctx;
+          const x = this.ball.x;
+          const y = this.ball.y;
+          const r = this.ball.radius;
+
+          ctx.save();
+          ctx.globalCompositeOperation = 'lighter';
+
+          const aura = ctx.createRadialGradient(x, y, 0, x, y, r * 2.8);
+          aura.addColorStop(0, 'rgba(255, 246, 214, 0.95)');
+          aura.addColorStop(0.35, 'rgba(255, 185, 74, 0.75)');
+          aura.addColorStop(1, 'rgba(255, 72, 0, 0)');
+          ctx.fillStyle = aura;
+          ctx.beginPath();
+          ctx.arc(x, y, r * 2.8, 0, TAU);
+          ctx.fill();
+
+          const core = ctx.createRadialGradient(x - r * 0.2, y - r * 0.25, 0, x, y, r);
+          core.addColorStop(0, 'rgba(255,255,250,1)');
+          core.addColorStop(0.5, 'rgba(255,186,83,0.98)');
+          core.addColorStop(1, 'rgba(255,84,0,0.95)');
+
+          ctx.fillStyle = core;
+          ctx.beginPath();
+          ctx.arc(x, y, r, 0, TAU);
+          ctx.fill();
+
+          ctx.restore();
+        }
+
+        draw() {
+          this.drawBackground();
+          this.drawRing();
+          this.trails.draw(this.ctx);
+          this.drawFireball();
+        }
+
+        frame(time) {
+          const t = time * 0.001;
+          const dt = clamp(t - this.lastTime || 0.016, 0.001, 0.033);
+          this.lastTime = t;
+
+          this.update(dt);
+          this.draw();
+
+          requestAnimationFrame((ts) => this.frame(ts));
+        }
+      }
+
+      const canvas = document.getElementById('gameCanvas');
+      new FireballGame(canvas);
+    })();
+  </script>
+</body>
+</html>
